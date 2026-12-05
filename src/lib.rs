@@ -1,7 +1,7 @@
 mod kv;
 mod ship;
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::{RefCell, Cell}, rc::Rc};
 use js_sys::Function as HostFunction;
 use rquickjs::{Ctx, Context, Object, Function, Runtime, Value};
 use wasm_bindgen::prelude::*;
@@ -15,15 +15,42 @@ pub struct Lagoon {
     ship: Rc<RefCell<Ship>>,
     kv: Rc<RefCell<KV>>,
     context: Context,
+    ticks: Rc<Cell<usize>>,
     _runtime: Runtime
 }
 
 #[wasm_bindgen]
 impl Lagoon {
     #[wasm_bindgen(constructor)]
-    pub fn new(kv_snapshot: &str, ship_fn: HostFunction) -> Result<Lagoon, JsValue> {
+    pub fn new(
+        max_stack_kb: usize,
+        memory_limit_kb: usize,
+        max_ticks: usize,
+        kv_snapshot: &str,
+        ship_fn: HostFunction
+    ) -> Result<Lagoon, JsValue> {
+        let safe_stack_kb = max_stack_kb.clamp(64, 768);
+
+        let stack_bytes = safe_stack_kb
+            .checked_mul(1024)
+            .ok_or_else(|| JsValue::from_str("Stack size overflow"))?;
+        let memory_bytes = memory_limit_kb
+            .checked_mul(1024)
+            .ok_or_else(|| JsValue::from_str("Memory limit overflow"))?;
+
         let runtime = Runtime::new().map_err(|e| JsValue::from_str(&e.to_string()))?;
-        runtime.set_max_stack_size(256 * 1024);
+        runtime.set_max_stack_size(stack_bytes);
+        runtime.set_memory_limit(memory_bytes);
+
+        let ticks = Rc::new(Cell::new(0));
+        if max_ticks > 0 {
+            let ticks_clone = Rc::clone(&ticks);
+            runtime.set_interrupt_handler(Some(Box::new(move || {
+                let current = ticks_clone.get();
+                ticks_clone.set(current + 1);
+                current >= max_ticks
+            })));
+        }
 
         let context = Context::full(&runtime).map_err(|e| JsValue::from_str(&e.to_string()))?;
 
@@ -97,12 +124,14 @@ impl Lagoon {
             _runtime: runtime,
             context,
             kv,
-            ship
+            ship,
+            ticks
         })
     }
 
     #[wasm_bindgen]
     pub fn eval(&self, code: &str) -> Result<String, JsValue> {
+        self.ticks.set(0);
         self.context.with(|ctx| {
             let result: Value = ctx
                 .eval(code)
@@ -138,6 +167,7 @@ impl Lagoon {
 
     #[wasm_bindgen]
     pub fn resolve(&self, req_id: u32, result_json: &str) -> Result<(), JsValue> {
+        self.ticks.set(0);
         let req = self.ship.borrow_mut().pending.remove(&req_id);
 
         if let Some(req) = req {
@@ -158,6 +188,7 @@ impl Lagoon {
 
     #[wasm_bindgen]
     pub fn reject(&self, req_id: u32, error_msg: &str) -> Result<(), JsValue> {
+        self.ticks.set(0);
         let req = self.ship.borrow_mut().pending.remove(&req_id);
 
         if let Some(req) = req {
