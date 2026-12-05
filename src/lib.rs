@@ -36,13 +36,6 @@ impl Lagoon {
     ) -> Result<Lagoon, JsValue> {
         console_error_panic_hook::set_once();
 
-        let runtime = Runtime::new()
-            .map_err(|e| JsValue::from_str(&format!("Runtime error: {}", e)))?;
-        
-        let context = Context::full(&runtime)
-            .map_err(|e| JsValue::from_str(&format!("Context error: {}", e)))?;
-
-
         let safe_stack_kb = max_stack_kb.clamp(64, 768);
 
         let stack_bytes = safe_stack_kb
@@ -55,6 +48,9 @@ impl Lagoon {
         let runtime = Runtime::new().map_err(|e| JsValue::from_str(&e.to_string()))?;
         runtime.set_max_stack_size(stack_bytes);
         runtime.set_memory_limit(memory_bytes);
+
+        let context = Context::full(&runtime)
+            .map_err(|e| JsValue::from_str(&format!("Context error: {}", e)))?;
 
         let ticks = Rc::new(Cell::new(0));
         if max_ticks > 0 {

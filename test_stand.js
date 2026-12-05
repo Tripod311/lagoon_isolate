@@ -36,7 +36,7 @@ async function test () {
 
 			KV.set("__result", shipResponse);
 		})().then(
-			(result) => __onDone(JSON.stringify()),
+			(result) => __onDone(),
 			(err) => __onError(JSON.stringify(err))
 		)
 	`;
