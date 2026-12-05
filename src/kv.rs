@@ -1,56 +1,60 @@
-use std::collections::HashMap;
+use rquickjs::{
+    class::Trace,
+    Class, Ctx, Object, Result, Value, JsLifetime};
 
-use rquickjs::{Ctx, Object, Persistent, Value as JsValue};
-
-pub struct KV {
-    snapshot: Persistent<Object<'static>>,
-    diff: HashMap<String, Persistent<JsValue<'static>>>,
+#[derive(Trace, JsLifetime)]
+#[rquickjs::class]
+pub struct KV<'js> {
+    snapshot: Object<'js>,
+    diff: Object<'js>,
 }
 
-impl KV {
-    pub fn new<'js>(
-        ctx: &Ctx<'js>,
-        snapshot_json: &str,
-    ) -> rquickjs::Result<Self> {
-        let parsed_val = ctx.json_parse(snapshot_json)?;
-        let snapshot_obj = parsed_val
+#[rquickjs::methods]
+impl<'js> KV<'js> {
+    pub fn get(&self, ctx: Ctx<'js>, key: String) -> Result<Value<'js>> {
+        if self.diff.contains_key(&key)? {
+            return self.diff.get(&key);
+        }
+
+        if self.snapshot.contains_key(&key)? {
+            return self.snapshot.get(&key);
+        }
+
+        Ok(Value::new_undefined(ctx))
+    }
+
+    pub fn set(&mut self, key: String, val: Value<'js>) -> Result<()> {
+        self.diff.set(&key, val)?;
+        Ok(())
+    }
+}
+
+impl<'js> KV<'js> {
+    pub fn register_in_ctx(ctx: &Ctx<'js>, snapshot_json: &str) -> Result<()> {
+        let parsed = ctx.json_parse(snapshot_json)?;
+        
+        let snapshot = parsed
             .into_object()
             .unwrap_or_else(|| Object::new(ctx.clone()).unwrap());
 
-        Ok(Self {
-            snapshot: Persistent::save(ctx, snapshot_obj),
-            diff: HashMap::new(),
-        })
-    }
+        let diff = Object::new(ctx.clone())?;
 
-    pub fn get<'js>(&self, ctx: &Ctx<'js>, key: String) -> rquickjs::Result<JsValue<'js>> {
-        if let Some(persistent_val) = self.diff.get(&key) {
-            return persistent_val.clone().restore(ctx);
-        }
-
-        let snap_obj = self.snapshot.clone().restore(ctx)?;
-        if snap_obj.contains_key(&key)? {
-            return snap_obj.get(&key);
-        }
-
-        return Ok(JsValue::new_undefined(ctx.clone()));
-    }
-
-    pub fn set<'js>(&mut self, ctx: &Ctx<'js>, key: String, value: JsValue<'js>) -> rquickjs::Result<()> {
-        let persistent_val = Persistent::save(ctx, value.clone());
-        self.diff.insert(key.clone(), persistent_val);
+        let kv_instance = Class::instance(ctx.clone(), KV { snapshot, diff })?;
+        ctx.globals().set("KV", kv_instance)?;
 
         Ok(())
     }
 
-    pub fn get_diff<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<JsValue<'js>> {
-        let diff_obj = Object::new(ctx.clone())?;
+    pub fn extract_diff_json(ctx: &Ctx<'js>) -> Result<String> {
+        let kv_class: Class<'js, KV<'js>> = ctx.globals().get("KV")?;
+        let kv_ref = kv_class.borrow();
 
-        for (key, persistent_val) in &self.diff {
-            let val = persistent_val.clone().restore(ctx)?;
-            diff_obj.set(key, val)?;
-        }
+        let json = ctx
+            .json_stringify(kv_ref.diff.clone())?
+            .and_then(|s| s.to_string().ok())
+            .unwrap_or_else(|| "{}".to_string());
 
-        Ok(diff_obj.into_value())
+        Ok(json)
     }
 }
+

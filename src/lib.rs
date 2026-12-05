@@ -1,11 +1,11 @@
 mod kv;
 mod ship;
 
-use std::{cell::{RefCell, Cell}, rc::Rc};
-use js_sys::Function as HostFunction;
-use rquickjs::{Ctx, Context, Object, Function, Runtime, Value};
+use std::{cell::{Cell}, rc::Rc};
+
+use rquickjs::{Context, Runtime, Value, Function};
 use wasm_bindgen::prelude::*;
-use wasm_bindgen::JsValue as WasmJsValue;
+use js_sys::Function as HostFunction;
 
 use kv::KV;
 use ship::Ship;
@@ -17,11 +17,9 @@ pub extern "C" fn __rquickjs_host_now_us() -> f64 {
 
 #[wasm_bindgen]
 pub struct Lagoon {
-    ship: Rc<RefCell<Ship>>,
-    kv: Rc<RefCell<KV>>,
-    context: Context,
     ticks: Rc<Cell<usize>>,
-    _runtime: Runtime
+    context: Context,
+    _runtime: Runtime,
 }
 
 #[wasm_bindgen]
@@ -32,9 +30,19 @@ impl Lagoon {
         memory_limit_kb: usize,
         max_ticks: usize,
         kv_snapshot: &str,
-        payload: &str,
-        ship_fn: HostFunction
+        host_ship: HostFunction,
+        host_on_done: HostFunction,
+        host_on_err: HostFunction
     ) -> Result<Lagoon, JsValue> {
+        console_error_panic_hook::set_once();
+
+        let runtime = Runtime::new()
+            .map_err(|e| JsValue::from_str(&format!("Runtime error: {}", e)))?;
+        
+        let context = Context::full(&runtime)
+            .map_err(|e| JsValue::from_str(&format!("Context error: {}", e)))?;
+
+
         let safe_stack_kb = max_stack_kb.clamp(64, 768);
 
         let stack_bytes = safe_stack_kb
@@ -58,169 +66,85 @@ impl Lagoon {
             })));
         }
 
-        let context = Context::full(&runtime).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        context
+            .with(|ctx| -> rquickjs::Result<()> {
+                KV::register_in_ctx(&ctx, kv_snapshot)?;
+                Ship::register_in_ctx(&ctx, host_ship)?;
 
-        // setup KV and Ship
+                // on done and on err
+                let done_fn = Function::new(ctx.clone(), move |ctx| -> rquickjs::Result<()> {
 
-        let ship = Rc::new(RefCell::new(Ship::new(ship_fn)));
+                    let diff_json = KV::extract_diff_json(&ctx)?;
 
-        fn qjs_rpc_call<'js>(
-            ship: &Rc<RefCell<Ship>>,
-            ctx: Ctx<'js>,
-            method: String,
-            payload: Value<'js>,
-        ) -> rquickjs::Result<Value<'js>> {
-            ship.borrow_mut().send_request(&ctx, method, payload)
-        }
+                    let _ = host_on_done.call1(
+                        &JsValue::NULL,
+                        &JsValue::from_str(&diff_json),
+                    );
 
-        fn qjs_get<'js>(
-            kv: &Rc<RefCell<KV>>,
-            ctx: Ctx<'js>,
-            key: String,
-        ) -> rquickjs::Result<Value<'js>> {
-            kv.borrow().get(&ctx, key)
-        }
-
-        fn qjs_set<'js>(
-            kv: &Rc<RefCell<KV>>,
-            ctx: Ctx<'js>,
-            key: String,
-            val: Value<'js>,
-        ) -> rquickjs::Result<()> {
-            kv.borrow_mut().set(&ctx, key, val)
-        }
-
-        let kv =context
-            .with(|ctx| -> rquickjs::Result<Rc<RefCell<KV>>> {
-                let kv_instance = Rc::new(RefCell::new(KV::new(
-                    &ctx,
-                    kv_snapshot
-                )?));
-
-                let kv_obj = Object::new(ctx.clone())?;
-
-                let kv_for_get = Rc::clone(&kv_instance);
-                let get_fn = Function::new(ctx.clone(), move |ctx, key| {
-                    qjs_get(&kv_for_get, ctx, key)
+                    Ok(())
                 })?;
 
-                let kv_for_set = Rc::clone(&kv_instance);
-                let set_fn = Function::new(ctx.clone(), move |ctx, key, val| {
-                    qjs_set(&kv_for_set, ctx, key, val)
+                let err_fn = Function::new(ctx.clone(), move |err_msg: String| {
+                    let _ = host_on_err.call1(&JsValue::NULL, &JsValue::from_str(&err_msg));
                 })?;
 
+                ctx.globals().set("__onDone", done_fn)?;
+                ctx.globals().set("__onError", err_fn)?;
 
-                kv_obj.set("get", get_fn)?;
-                kv_obj.set("set", set_fn)?;
-
-                ctx.globals().set("KV", kv_obj)?;
-
-                let ship_clone = Rc::clone(&ship);
-                let ship_fn = Function::new(ctx.clone(), move |ctx,method,payload| {
-                    qjs_rpc_call(&ship_clone, ctx, method, payload)
-                })?;
-
-                ctx.globals().set("Ship", ship_fn)?;
-
-                // set payload args as global Args
-
-                let parsed_args = ctx.json_parse(payload)?;
-
-                ctx.globals().set("Args", parsed_args)?;
-
-                Ok(kv_instance)
+                Ok(())
             })
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
         Ok(Lagoon {
-            _runtime: runtime,
+            ticks,
             context,
-            kv,
-            ship,
-            ticks
+            _runtime: runtime,
         })
     }
 
     #[wasm_bindgen]
-    pub fn eval(&self, code: &str) -> Result<String, JsValue> {
-        self.ticks.set(0);
+    pub fn eval(&self, code: &str) -> Result<(), JsValue> {
         self.context.with(|ctx| {
-            let result: Value = ctx
-                .eval(code)
-                .map_err(|e| JsValue::from_str(&format!("{:?}", e)))?;
+            let res: rquickjs::Result<Value> = ctx.eval(code);
 
-            let out = result
-                .as_string()
-                .and_then(|s| s.to_string().ok())
-                .unwrap_or_else(|| format!("{:?}", result));
+            match res {
+                Ok(_) => { /* do nothing */ },
+                Err(_) => {
+                    let exc = ctx.catch();
+                    let err_text = exc
+                        .as_exception()
+                        .map(|e| format!("{}\n{}", e.message().unwrap_or_default(), e.stack().unwrap_or_default()))
+                        .unwrap_or_else(|| format!("{:?}", exc));
+                    return Err(JsValue::from_str(&err_text));
+                }
+            };
 
-            Ok(out)
-        })
-    }
+            ctx.drain_jobs()
+                .map_err(|e| JsValue::from_str(&format!("Job error: {:?}", e)))?;
 
-    #[wasm_bindgen]
-    pub fn take_diff_json(&self) -> Result<String, WasmJsValue> {
-        self.context.with(|ctx| {
-            let diff_val = self
-                .kv
-                .borrow()
-                .get_diff(&ctx)
-                .map_err(|e| WasmJsValue::from_str(&format!("{:?}", e)))?;
-
-            let json = ctx
-                .json_stringify(diff_val)
-                .map_err(|e| WasmJsValue::from_str(&e.to_string()))?
-                .and_then(|s| s.to_string().ok())
-                .unwrap_or_else(|| "{}".to_string());
-
-            Ok(json)
+            Ok(())
         })
     }
 
     #[wasm_bindgen]
     pub fn resolve(&self, req_id: u32, result_json: &str) -> Result<(), JsValue> {
         self.ticks.set(0);
-        let req = self.ship.borrow_mut().pending.remove(&req_id);
+        self.context.with(|ctx| {
+            Ship::resolve_req(&ctx, req_id, result_json)
+                .map_err(|e| JsValue::from_str(&format!("Ship resolve error: {:?}", e)))?;
 
-        if let Some(req) = req {
-            self.context.with(|ctx| -> rquickjs::Result<()> {
-                let resolve_fn = req.resolve.restore(&ctx)?;
-                let val = ctx.json_parse(result_json)?;
-                resolve_fn.call::<_, ()>((val,))?;
-                Ok(())
-            })
-            .map_err(|e| JsValue::from_str(&format!("{:?}", e)))?;
-
-            // Обязательно прокручиваем очередь микротасков, чтобы код после `await` выполнился!
-            self.drain_jobs()?;
-        }
-
-        Ok(())
+            ctx.drain_jobs()
+                .map_err(|e| JsValue::from_str(&format!("Job error: {:?}", e)))
+        })
     }
 
     #[wasm_bindgen]
     pub fn reject(&self, req_id: u32, error_msg: &str) -> Result<(), JsValue> {
         self.ticks.set(0);
-        let req = self.ship.borrow_mut().pending.remove(&req_id);
-
-        if let Some(req) = req {
-            self.context.with(|ctx| -> rquickjs::Result<()> {
-                let reject_fn = req.reject.restore(&ctx)?;
-                reject_fn.call::<_, ()>((error_msg,))?;
-                Ok(())
-            })
-            .map_err(|e| JsValue::from_str(&format!("{:?}", e)))?;
-
-            self.drain_jobs()?;
-        }
-
-        Ok(())
-    }
-}
-
-impl Lagoon {
-    fn drain_jobs(&self) -> Result<(), JsValue> {
         self.context.with(|ctx| {
+            Ship::reject_req(&ctx, req_id, error_msg)
+                .map_err(|e| JsValue::from_str(&format!("Ship reject error: {:?}", e)))?;
+
             ctx.drain_jobs()
                 .map_err(|e| JsValue::from_str(&format!("Job error: {:?}", e)))
         })
