@@ -10,6 +10,11 @@ use wasm_bindgen::JsValue as WasmJsValue;
 use kv::KV;
 use ship::Ship;
 
+#[unsafe(no_mangle)]
+pub extern "C" fn __rquickjs_host_now_us() -> f64 {
+    js_sys::Date::now() * 1000.0
+}
+
 #[wasm_bindgen]
 pub struct Lagoon {
     ship: Rc<RefCell<Ship>>,
@@ -27,6 +32,7 @@ impl Lagoon {
         memory_limit_kb: usize,
         max_ticks: usize,
         kv_snapshot: &str,
+        payload: &str,
         ship_fn: HostFunction
     ) -> Result<Lagoon, JsValue> {
         let safe_stack_kb = max_stack_kb.clamp(64, 768);
@@ -114,7 +120,13 @@ impl Lagoon {
                     qjs_rpc_call(&ship_clone, ctx, method, payload)
                 })?;
 
-                ctx.globals().set("ship", ship_fn)?;
+                ctx.globals().set("Ship", ship_fn)?;
+
+                // set payload args as global Args
+
+                let parsed_args = ctx.json_parse(payload)?;
+
+                ctx.globals().set("Args", parsed_args)?;
 
                 Ok(kv_instance)
             })
